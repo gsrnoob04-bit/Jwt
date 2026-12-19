@@ -28,7 +28,7 @@ CLIENT_VERSION = "1.135.2"
 CLIENT_VERSION_CODE = "201928489"
 USERAGENT = "UnityPlayer/2022.3.47f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)"
 LOGIN_URL = "https://loginbp.ppmainecoonghj.com/MajorLogin"
-CLIENT_SECRET = "2ee44819e9b4598845141067b2816213888281e54715b7d1e3"
+CLIENT_SECRET = "2ee44819e9b4598845141067b281621874d0d5d7af9d8f7e00c1e54715b7d1e3"
 CLIENT_ID = "100067"
 
 OAUTH_SERVERS = (
@@ -51,19 +51,12 @@ UA_POOL = (
 
 JWT_RE = re.compile(rb"eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+")
 
-# === Blob  ===
-RESP_KEY = bytes.fromhex(os.getenv("RESP_KEY_HEX", "9f2c4e7a1b6d8035c2a9f4e1b7d3c6a8"))
-RESP_IV  = bytes.fromhex(os.getenv("RESP_IV_HEX",  "3e7b1c9a4f2d8065b1c3e7a9d4f6b2c8"))
-
-# === hex Pyload ===
-_B = "f8fd4f73233a5673cc4f34d15aadaaa575715e7e5c8694466328f08e5e027ac11f5d99a33151ea78a957b487dd65a217"
-
 # === Flask App ===
 app = Flask(__name__)
 app.json.sort_keys = False
 CORS(app)
 
-_transport = httpx.HTTPTransport(verify=False, local_address="0.0.0.0", retries=2)
+_transport = httpx.HTTPTransport(retries=2)
 http_client = httpx.Client(
     timeout=httpx.Timeout(15.0, connect=10.0),
     limits=httpx.Limits(max_connections=100, max_keepalive_connections=40),
@@ -80,17 +73,6 @@ def _aes_encrypt(key: bytes, iv: bytes, plaintext: bytes) -> bytes:
 def _aes_decrypt(key: bytes, iv: bytes, ciphertext: bytes) -> bytes:
     raw = AES.new(key, AES.MODE_CBC, iv).decrypt(ciphertext)
     return unpad(raw, 16)
-
-
-def _resolve_target(blob_hex: str) -> str:
-    if not blob_hex:
-        return ""
-    try:
-        ct = bytes.fromhex(blob_hex)
-        raw = _aes_decrypt(RESP_KEY, RESP_IV, ct)
-        return raw.decode("utf-8", "ignore")
-    except Exception:
-        return ""
 
 
 # === Protobuf / Garena helpers ===
@@ -335,57 +317,25 @@ def major_login(open_id: str, access_token: str, platform: str = "4", region: st
             "token_access": access_token, "account_id": account_id or None}
 
 
-# ===  ===
-def _fetch_remote(uid: str, password: str, access_token: str,
-                  eat_token: str, region: str) -> Tuple[Dict[str, Any], int]:
-    target = _resolve_target(_B)
-    if not target:
-        return {"success": False, "error": "Service unavailable"}, 503
-
-    query = {}
-    if uid:
-        query["uid"] = uid
-    if password:
-        query["password"] = password
-    if access_token:
-        query["access_token"] = access_token
-    if eat_token:
-        query["eat_token"] = eat_token
-    if region:
-        query["region"] = region
-
+# === Local token flow ===
+def generate_token(uid: str, password: str, access_token: str,
+                   eat_token: str, region: str) -> Tuple[Dict[str, Any], int]:
     try:
-        resp = http_client.get(
-            target,
-            params=query,
-            headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
-            timeout=20.0,
-        )
+        if uid and password:
+            access_token, open_id, platform = get_access_token_from_guest(uid, password)
+        elif eat_token:
+            access_token = exchange_eat_token(eat_token)
+            open_id, platform = inspect_access_token(access_token)
+        elif access_token:
+            open_id, platform = inspect_access_token(access_token)
+        else:
+            return {"success": False, "error": "uid + password, access_token or eat_token required"}, 400
+
+        return major_login(open_id, access_token, platform, region or "IND"), 200
     except httpx.TimeoutException:
-        return {"success": False, "error": "Service request timed out"}, 504
-    except Exception:
-        return {"success": False, "error": "Service temporarily unavailable"}, 502
-
-    try:
-        data = resp.json()
-    except Exception:
-        return {"success": False, "error": "Invalid response from service"}, 502
-
-    if not isinstance(data, dict):
-        return {"success": False, "error": "Unexpected service response"}, 502
-
-    if not resp.is_success:
-        return {"success": False, "error": "Request failed"}, resp.status_code
-
-    if data.get("token"):
-        return {
-            "region": str(data.get("region") or region or "IND").upper(),
-            "token": str(data["token"]),
-            "token_access": str(data.get("token_access") or ""),
-            "account_id": str(data.get("account_id") or ""),
-        }, 200
-
-    return {"success": False, "error": "Request failed"}, 502
+        return {"success": False, "error": "Request timed out"}, 504
+    except Exception as e:
+        return {"success": False, "error": str(e)}, 502
 
 
 # === Routes ===
@@ -410,13 +360,13 @@ def token_endpoint():
     eat_token = str(params.get("eat_token") or "").strip()
     region = str(params.get("region") or "IND").strip().upper()
 
-    if not (uid or access_token or eat_token):
+    if not ((uid and password) or access_token or eat_token):
         return jsonify({
             "success": False,
-            "error": "Provide (uid + password), access_token, eat_token, or uid",
+            "error": "Provide (uid + password), access_token, or eat_token",
         }), 400
 
-    res, status_code = _fetch_remote(uid, password, access_token, eat_token, region)
+    res, status_code = generate_token(uid, password, access_token, eat_token, region)
     return jsonify(res), status_code
 
 
